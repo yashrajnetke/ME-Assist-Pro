@@ -73,6 +73,9 @@ private fun Assist() {
     val scope = rememberCoroutineScope()
     val preferences=remember(context){context.getSharedPreferences("connection",android.content.Context.MODE_PRIVATE)}
     var origin by remember { mutableStateOf(preferences.getString("origin", "") ?: "") }
+    val localStore=remember(context){LocalWorkspaceStore(context)}
+    var offlineMode by remember { mutableStateOf(origin.isBlank()) }
+    var localSignedIn by remember { mutableStateOf(false) }
     var setupOpen by remember { mutableStateOf(false) }
     var originDraft by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -161,14 +164,24 @@ private fun Assist() {
             message="LAR workbook saved"
         }
     }
+    if(localSignedIn){
+        OfflineWorkspace(localStore, onSignOut={localSignedIn=false;password="";message=""})
+        return
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (token.isBlank()) {
-            val canSignIn=!busy && origin.isNotBlank() && employee.isNotBlank() && password.isNotEmpty()
+            val canSignIn=!busy && (offlineMode || origin.isNotBlank()) && employee.isNotBlank() && password.isNotEmpty()
             val signIn: () -> Unit = {
                 if(canSignIn) runTask {
-                    val r=JSONObject(request(origin,"/login",method="POST",data=JSONObject().put("employee",employee.trim()).put("password",password)))
-                    employee=r.optString("employee",employee.trim())
-                    token=r.getString("token"); role=r.getString("role"); password=""; passwordVisible=false; refresh()
+                    if(offlineMode){
+                        val valid=withContext(Dispatchers.IO){localStore.authenticate(employee.trim(),password)}
+                        require(valid){"Incorrect local employee ID or password"}
+                        password="";passwordVisible=false;localSignedIn=true
+                    } else {
+                        val r=JSONObject(request(origin,"/login",method="POST",data=JSONObject().put("employee",employee.trim()).put("password",password)))
+                        employee=r.optString("employee",employee.trim())
+                        token=r.getString("token"); role=r.getString("role"); password=""; passwordVisible=false; refresh()
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -184,22 +197,28 @@ private fun Assist() {
             }
             Spacer(Modifier.height(12.dp))
             Text("Welcome back",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.SemiBold)
-            Text("Sign in with your company employee account.",style=MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                FilterChip(selected=offlineMode,onClick={if(!busy){offlineMode=true;password="";message=""}},label={Text("Offline login")})
+                FilterChip(selected=!offlineMode,onClick={if(!busy){offlineMode=false;password="";message=""}},label={Text("Company login")})
+            }
+            Text(if(offlineMode) "Sign in to your private device workspace. No server required." else "Sign in with your company employee account.",style=MaterialTheme.typography.bodyMedium)
             OutlinedTextField(employee,{employee=it},modifier=Modifier.fillMaxWidth(),label={Text("Employee ID")},singleLine=true,enabled=!busy,shape=RoundedCornerShape(14.dp),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Next))
             OutlinedTextField(password,{password=it},modifier=Modifier.fillMaxWidth(),label={Text("Password")},visualTransformation=if(passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),singleLine=true,enabled=!busy,shape=RoundedCornerShape(14.dp),
                 trailingIcon={TextButton(onClick={passwordVisible=!passwordVisible}){Text(if(passwordVisible) "Hide" else "Show")}},
                 keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password,imeAction=ImeAction.Done),keyboardActions=KeyboardActions(onDone={signIn()}))
             Button(enabled=canSignIn,onClick=signIn,modifier=Modifier.fillMaxWidth().heightIn(min=54.dp),shape=RoundedCornerShape(14.dp)) {
-                Text(if(busy && !setupOpen) "Connecting..." else "Sign in")
+                Text(if(busy && !setupOpen) "Signing in..." else "Sign in")
             }
-            Surface(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp),color=MaterialTheme.colorScheme.surfaceVariant) {
+            if(offlineMode) {
+                Text("Offline workspace: tickets are stored only on this phone. No live multi-device engineer status.",style=MaterialTheme.typography.bodySmall)
+            } else Surface(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp),color=MaterialTheme.colorScheme.surfaceVariant) {
                 Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                     Text(if(origin.isBlank()) "Company server not configured" else "Company server configured",fontWeight=FontWeight.Medium)
                     Text(if(origin.isBlank()) "Ask your administrator for the company server address. Login is unavailable until setup is complete." else "Server address saved. Internet or company network access is required.",style=MaterialTheme.typography.bodySmall)
                     TextButton(enabled=!busy,onClick={originDraft=origin;setupOpen=true;message=""}){Text(if(origin.isBlank()) "Set up company connection" else "Connection settings")}
                 }
             }
-            Text("Need access? Contact your company administrator.",modifier=Modifier.fillMaxWidth(),textAlign=TextAlign.Center,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            if(!offlineMode) Text("Need access? Contact your company administrator.",modifier=Modifier.fillMaxWidth(),textAlign=TextAlign.Center,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
             if(setupOpen) AlertDialog(
                 onDismissRequest={if(!busy) setupOpen=false},
                 title={Text("Company connection")},
