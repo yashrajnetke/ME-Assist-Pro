@@ -6,6 +6,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from typing import Literal
 from math import ceil
+from fastapi.responses import Response
+from lar import parse_lar, export_lar, MAX_BYTES
+import base64, binascii, json
 
 DB = os.environ.get("ME_DATABASE", "me_assist.db")
 app = FastAPI(title="ME Assist Pro", version="0.1.0")
@@ -38,6 +41,8 @@ def init():
         CREATE TABLE IF NOT EXISTS skills(employee TEXT NOT NULL REFERENCES employees(id), category TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(employee,category));
         CREATE TABLE IF NOT EXISTS category_targets(category TEXT PRIMARY KEY COLLATE NOCASE, eta_minutes INTEGER NOT NULL CHECK(eta_minutes BETWEEN 1 AND 10080));
         CREATE TABLE IF NOT EXISTS downtime(id INTEGER PRIMARY KEY, line_key TEXT NOT NULL, line TEXT NOT NULL, started_at TEXT NOT NULL, started_by TEXT NOT NULL REFERENCES employees(id), source_ticket TEXT NOT NULL REFERENCES tickets(id), ended_at TEXT, ended_by TEXT REFERENCES employees(id), restart_note TEXT);
+        CREATE TABLE IF NOT EXISTS lar_imports(digest TEXT PRIMARY KEY, imported_by TEXT NOT NULL REFERENCES employees(id), imported_at TEXT NOT NULL, row_count INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS lar_history(id INTEGER PRIMARY KEY, digest TEXT NOT NULL REFERENCES lar_imports(digest), sheet TEXT NOT NULL, source_row INTEGER NOT NULL, record TEXT NOT NULL, UNIQUE(digest,sheet,source_row));
         CREATE UNIQUE INDEX IF NOT EXISTS one_open_stoppage ON downtime(line_key) WHERE ended_at IS NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS one_active_ticket ON tickets(engineer) WHERE status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS');
         """)
@@ -340,6 +345,64 @@ def history(ticket:str,user=Depends(auth)):
         if user["role"]=="operator" and t["reporter"]!=user["id"]:
             raise HTTPException(403,"Permission denied")
         return [dict(r) for r in c.execute("SELECT * FROM history WHERE ticket=? ORDER BY id",(ticket,))]
+
+class LarWorkbook(BaseModel):
+    content_base64: str = Field(min_length=1,max_length=((MAX_BYTES+2)//3)*4)
+    confirm_digest: str | None = Field(default=None,max_length=64)
+
+def decode_lar(body):
+    try:
+        data=base64.b64decode(body.content_base64,validate=True)
+        return parse_lar(data)
+    except (ValueError,binascii.Error) as e:
+        raise HTTPException(422,str(e))
+    except Exception:
+        raise HTTPException(422,"Unreadable XLSX workbook")
+
+@app.post("/lar/import/preview")
+def lar_preview(body:LarWorkbook,user=Depends(auth)):
+    require(user,"admin")
+    result=decode_lar(body)
+    with db() as c:
+        duplicate=bool(c.execute("SELECT 1 FROM lar_imports WHERE digest=?",(result["digest"],)).fetchone())
+    return {"digest":result["digest"],"count":len(result["records"]),"warnings":result["warnings"],"sample":result["records"][:10],"already_imported":duplicate}
+
+@app.post("/lar/import")
+def lar_import(body:LarWorkbook,user=Depends(auth)):
+    require(user,"admin")
+    result=decode_lar(body)
+    if body.confirm_digest!=result["digest"]:
+        raise HTTPException(409,"Preview and confirm the exact workbook first")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM lar_imports WHERE digest=?",(result["digest"],)).fetchone():
+            raise HTTPException(409,"This workbook has already been imported")
+        c.execute("INSERT INTO lar_imports VALUES(?,?,?,?)",(result["digest"],user["id"],now(),len(result["records"])))
+        c.executemany("INSERT INTO lar_history(digest,sheet,source_row,record) VALUES(?,?,?,?)",
+                      [(result["digest"],r["sheet"],r["row"],json.dumps(r,ensure_ascii=False)) for r in result["records"]])
+    return {"imported":len(result["records"]),"digest":result["digest"]}
+
+@app.get("/lar/export")
+def lar_export(source:Literal["tickets","historical"]="tickets",user=Depends(auth)):
+    require(user,"admin","supervisor")
+    with db() as c:
+        if source=="historical":
+            records=[json.loads(r["record"]) for r in c.execute("SELECT record FROM lar_history ORDER BY id")]
+        else:
+            records=[{"serial":i,"date":r["created_at"],"line":r["line"],"model":r["model"],"issue":r["description"],"solution":r["solution"],"quantity":r["quantity"]} for i,r in enumerate(c.execute("SELECT * FROM tickets ORDER BY created_at"),1)]
+    if len(records)>10000:
+        raise HTTPException(413,"Export exceeds 10000 records; filtered exports are required")
+    return Response(export_lar(records),media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":'attachment; filename="LAR.xlsx"'})
+
+@app.get("/reports/summary")
+def report_summary(user=Depends(auth)):
+    require(user,"admin","supervisor")
+    with db() as c:
+        counts=[dict(r) for r in c.execute("SELECT category,COUNT(*) AS count FROM tickets GROUP BY category ORDER BY count DESC,category")]
+        statuses=[dict(r) for r in c.execute("SELECT status,COUNT(*) AS count FROM tickets GROUP BY status ORDER BY status")]
+        durations=[seconds_between(r["started_at"],r["resolved_at"]) for r in c.execute("SELECT started_at,resolved_at FROM tickets WHERE status='CLOSED' AND started_at IS NOT NULL AND resolved_at IS NOT NULL")]
+        history_count=c.execute("SELECT COUNT(*) FROM lar_history").fetchone()[0]
+    return {"categories":counts,"statuses":statuses,"closed_repair_sample_count":len(durations),"mean_closed_repair_seconds":sum(durations)/len(durations) if durations else None,"historical_records":history_count}
 
 init()
 if __name__=="__main__":

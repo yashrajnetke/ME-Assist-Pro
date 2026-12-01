@@ -102,3 +102,36 @@ def test_line_downtime():
     assert client.post("/tickets",headers=headers["operator"],json=payload).status_code==201
     matches=[e for e in client.get("/downtime",headers=headers["supervisor"]).json()["events"] if e["line_key"]=="downtime test line"]
     assert len(matches)==2 and sum(e["ended_at"] is None for e in matches)==1
+
+def test_lar_import_export():
+    from openpyxl import Workbook,load_workbook
+    from io import BytesIO
+    import base64
+    client=TestClient(app)
+    provision("lar_admin","admin","Test-only-password-123")
+    token=client.post("/login",json={"employee":"lar_admin","password":"Test-only-password-123"}).json()["token"]
+    h={"Authorization":"Bearer "+token}
+    wb=Workbook(); ws=wb.active; ws.title="Older"
+    ws.append(["Generic title"]); ws.append(["SR NO","LINE ISSUE","SOLUTION","NOS "])
+    ws.append([1,"=generic issue","Generic fix",3])
+    ws["B3"].data_type="s"
+    ws=wb.create_sheet("Newer")
+    ws.append(["SR NO","Date","line no / Dept","model","LINE ISSUE","SOLUTION","NOS "])
+    ws.append([2,"2026-01-01","Line 1","Generic","Example","Resolved",1])
+    buf=BytesIO(); wb.save(buf)
+    body={"content_base64":base64.b64encode(buf.getvalue()).decode()}
+    assert client.post("/lar/import/preview",json=body).status_code==401
+    preview=client.post("/lar/import/preview",headers=h,json=body)
+    assert preview.status_code==200,preview.text
+    result=preview.json()
+    assert result["count"]==2 and result["sample"][0]["date"] is None
+    assert result["sample"][0]["line"] is None
+    assert client.post("/lar/import",headers=h,json=body).status_code==409
+    body["confirm_digest"]=result["digest"]
+    assert client.post("/lar/import",headers=h,json=body).json()["imported"]==2
+    assert client.post("/lar/import",headers=h,json=body).status_code==409
+    response=client.get("/lar/export?source=historical",headers=h)
+    assert response.status_code==200
+    exported=load_workbook(BytesIO(response.content))
+    assert exported.active["E2"].value=="=generic issue" and exported.active["E2"].data_type=="s"
+    assert client.get("/reports/summary",headers=h).json()["historical_records"]>=2
