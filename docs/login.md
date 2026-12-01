@@ -1,0 +1,2 @@
+# Login screen (0.1.1)
+The default screen has employee ID and password only, with a separate connection settings dialog. The app validates an HTTPS origin, checks /health and saves the address locally for future launches. Passwords and tokens are not persisted. No hardcoded server or employee credentials, no offline login bypass. A real deployed backend and provisioned employee accounts are required. The health check confirms reachability, not ownership; users must use their company-approved server. UI/device verification remains pending until tested.

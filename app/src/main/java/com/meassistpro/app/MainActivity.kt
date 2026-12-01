@@ -13,6 +13,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -62,7 +71,11 @@ private suspend fun request(origin: String, path: String, token: String = "", me
 private fun Assist() {
     val context=LocalContext.current
     val scope = rememberCoroutineScope()
-    var origin by remember { mutableStateOf("") }
+    val preferences=remember(context){context.getSharedPreferences("connection",android.content.Context.MODE_PRIVATE)}
+    var origin by remember { mutableStateOf(preferences.getString("origin", "") ?: "") }
+    var setupOpen by remember { mutableStateOf(false) }
+    var originDraft by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
     var employee by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
@@ -149,17 +162,67 @@ private fun Assist() {
         }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("ME Assist Pro",style=MaterialTheme.typography.headlineMedium)
         if (token.isBlank()) {
-            Text("Employee sign in")
-            OutlinedTextField(origin,{origin=it},label={Text("HTTPS server URL")},singleLine=true)
-            OutlinedTextField(employee,{employee=it},label={Text("Employee ID")},singleLine=true)
-            OutlinedTextField(password,{password=it},label={Text("Password")},visualTransformation=PasswordVisualTransformation(),singleLine=true)
-            Button(enabled=!busy,onClick={runTask {
-                val r=JSONObject(request(origin,"/login",method="POST",data=JSONObject().put("employee",employee).put("password",password)))
-                token=r.getString("token"); role=r.getString("role"); password=""; refresh()
-            }}) { Text("Sign in") }
+            val canSignIn=!busy && origin.isNotBlank() && employee.isNotBlank() && password.isNotEmpty()
+            val signIn: () -> Unit = {
+                if(canSignIn) runTask {
+                    val r=JSONObject(request(origin,"/login",method="POST",data=JSONObject().put("employee",employee.trim()).put("password",password)))
+                    employee=r.optString("employee",employee.trim())
+                    token=r.getString("token"); role=r.getString("role"); password=""; passwordVisible=false; refresh()
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(24.dp),colors=CardDefaults.cardColors(containerColor=Color(0xFF12304A))) {
+                Column(Modifier.fillMaxWidth().padding(26.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Surface(shape=RoundedCornerShape(16.dp),color=Color(0xFF284E6A)) {
+                        Text("ME",Modifier.padding(horizontal=18.dp,vertical=14.dp),style=MaterialTheme.typography.headlineMedium,fontWeight=FontWeight.Bold,color=Color.White)
+                    }
+                    Text("ME Assist Pro",style=MaterialTheme.typography.headlineMedium,fontWeight=FontWeight.Bold,color=Color.White,textAlign=TextAlign.Center)
+                    Text("Manufacturing Engineering Assistance",color=Color(0xFFC9DAE8),textAlign=TextAlign.Center)
+                    Text("Report faster. Resolve smarter.",style=MaterialTheme.typography.bodySmall,color=Color(0xFFC9DAE8))
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("Welcome back",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.SemiBold)
+            Text("Sign in with your company employee account.",style=MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(employee,{employee=it},modifier=Modifier.fillMaxWidth(),label={Text("Employee ID")},singleLine=true,enabled=!busy,shape=RoundedCornerShape(14.dp),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Next))
+            OutlinedTextField(password,{password=it},modifier=Modifier.fillMaxWidth(),label={Text("Password")},visualTransformation=if(passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),singleLine=true,enabled=!busy,shape=RoundedCornerShape(14.dp),
+                trailingIcon={TextButton(onClick={passwordVisible=!passwordVisible}){Text(if(passwordVisible) "Hide" else "Show")}},
+                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password,imeAction=ImeAction.Done),keyboardActions=KeyboardActions(onDone={signIn()}))
+            Button(enabled=canSignIn,onClick=signIn,modifier=Modifier.fillMaxWidth().heightIn(min=54.dp),shape=RoundedCornerShape(14.dp)) {
+                Text(if(busy && !setupOpen) "Connecting..." else "Sign in")
+            }
+            Surface(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp),color=MaterialTheme.colorScheme.surfaceVariant) {
+                Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text(if(origin.isBlank()) "Company server not configured" else "Company server configured",fontWeight=FontWeight.Medium)
+                    Text(if(origin.isBlank()) "Ask your administrator for the company server address. Login is unavailable until setup is complete." else "Server address saved. Internet or company network access is required.",style=MaterialTheme.typography.bodySmall)
+                    TextButton(enabled=!busy,onClick={originDraft=origin;setupOpen=true;message=""}){Text(if(origin.isBlank()) "Set up company connection" else "Connection settings")}
+                }
+            }
+            Text("Need access? Contact your company administrator.",modifier=Modifier.fillMaxWidth(),textAlign=TextAlign.Center,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            if(setupOpen) AlertDialog(
+                onDismissRequest={if(!busy) setupOpen=false},
+                title={Text("Company connection")},
+                text={Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    Text("Enter the HTTPS address provided by your company administrator. Only use a server you trust.")
+                    OutlinedTextField(originDraft,{originDraft=it},modifier=Modifier.fillMaxWidth(),label={Text("HTTPS server address")},placeholder={Text("https://your-company-server")},singleLine=true,enabled=!busy,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri))
+                    if(message.isNotBlank()) Text(message,color=MaterialTheme.colorScheme.error)
+                    if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }},
+                confirmButton={TextButton(enabled=!busy && originDraft.isNotBlank(),onClick={runTask {
+                    val candidate=originDraft.trim().trimEnd('/')
+                    val parsed=java.net.URI(candidate)
+                    require(parsed.scheme=="https" && !parsed.host.isNullOrBlank() && parsed.userInfo==null && parsed.rawQuery==null && parsed.rawFragment==null && parsed.rawPath.isNullOrEmpty()){"Enter a valid HTTPS server origin without a path"}
+                    val status=JSONObject(request(candidate,"/health"))
+                    require(status.optString("status")=="ok"){"Server health check failed"}
+                    origin=candidate
+                    preferences.edit().putString("origin",candidate).apply()
+                    password="";passwordVisible=false;setupOpen=false;message="Company connection saved"
+                }}){Text("Test and save")}},
+                dismissButton={TextButton(enabled=!busy,onClick={setupOpen=false;message=""}){Text("Cancel")}}
+            )
         } else {
+            Text("ME Assist Pro",style=MaterialTheme.typography.headlineMedium)
             Text("$employee · $role")
             Text(if(lastRefresh.isBlank()) "Not yet synchronized" else "Last synchronized: $lastRefresh · refresh every 15 sec")
             if(refreshError.isNotBlank()) Text(refreshError,color=MaterialTheme.colorScheme.error)
