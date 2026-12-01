@@ -14,6 +14,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONArray
@@ -59,6 +61,9 @@ private fun Assist() {
     var role by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var lastRefresh by remember { mutableStateOf("") }
+    var refreshError by remember { mutableStateOf("") }
+    var skillCategories by remember { mutableStateOf("") }
     var tickets by remember { mutableStateOf(JSONArray()) }
     var engineers by remember { mutableStateOf(JSONArray()) }
     var line by remember { mutableStateOf("") }
@@ -71,8 +76,27 @@ private fun Assist() {
     var eta by remember { mutableStateOf("15") }
     var solution by remember { mutableStateOf("") }
     suspend fun refresh() {
-        tickets = JSONArray(request(origin,"/tickets",token))
-        engineers = JSONArray(request(origin,"/engineers",token))
+        val currentToken=token
+        val nextTickets=JSONArray(request(origin,"/tickets",currentToken))
+        val nextEngineers=JSONArray(request(origin,"/engineers",currentToken))
+        if(token==currentToken && currentToken.isNotBlank()){
+            tickets=nextTickets
+            engineers=nextEngineers
+            lastRefresh=java.time.LocalTime.now().withNano(0).toString()
+            refreshError=""
+        }
+    }
+    LaunchedEffect(token) {
+        while(token.isNotBlank()) {
+            delay(15000)
+            if(!busy) {
+                busy=true
+                try { refresh() }
+                catch(e: CancellationException) { throw e }
+                catch(e: Exception) { refreshError="Automatic refresh failed; displayed data may be stale." }
+                finally { busy=false }
+            }
+        }
     }
     fun runTask(block: suspend () -> Unit) {
         if (busy) return
@@ -95,6 +119,13 @@ private fun Assist() {
             }}) { Text("Sign in") }
         } else {
             Text("$employee · $role")
+            Text(if(lastRefresh.isBlank()) "Not yet synchronized" else "Last synchronized: $lastRefresh · refresh every 15 sec")
+            if(refreshError.isNotBlank()) Text(refreshError,color=MaterialTheme.colorScheme.error)
+            val allTickets=(0 until tickets.length()).map{tickets.getJSONObject(it)}
+            val active=allTickets.count{it.getString("status")!="CLOSED"}
+            val critical=allTickets.count{it.getString("status")!="CLOSED" && it.getInt("priority")==1}
+            val available=(0 until engineers.length()).count{engineers.getJSONObject(it).getString("availability")=="AVAILABLE"}
+            Text("Open: $active | Critical: $critical | Available engineers: $available",style=MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(enabled=!busy,onClick={runTask {refresh()}}){Text("Refresh")}
                 OutlinedButton(enabled=!busy,onClick={token="";role="";tickets=JSONArray();engineers=JSONArray();message=""}){Text("Sign out locally")}
@@ -127,11 +158,30 @@ private fun Assist() {
             for(i in 0 until engineers.length()) {
                 val e=engineers.getJSONObject(i)
                 Text(e.getString("id")+" — "+e.getString("availability")+" | updated "+e.optString("availability_at","unknown"))
-                if(!e.isNull("ticket")) Text("Ticket: "+e.getString("ticket")+" | estimate "+e.optString("eta_minutes")+" min")
+                if(!e.isNull("ticket")) {
+                    Text("Ticket: "+e.getString("ticket")+" | estimated repair remaining: "+e.optString("remaining_repair_minutes","unknown")+" min")
+                    if(e.optBoolean("repair_estimate_overdue")) Text("Repair estimate exceeded",color=MaterialTheme.colorScheme.error)
+                }
             }
             if(role in listOf("supervisor","admin")) {
                 OutlinedTextField(selectedEngineer,{selectedEngineer=it},label={Text("Engineer ID for assignment")})
                 OutlinedTextField(eta,{eta=it},label={Text("Estimated repair minutes")})
+            }
+            if(role=="admin"){
+                Text("Dispatch configuration",style=MaterialTheme.typography.titleMedium)
+                OutlinedTextField(skillCategories,{skillCategories=it},label={Text("Engineer skills (comma separated)")})
+                Button(enabled=!busy && selectedEngineer.isNotBlank(),onClick={runTask {
+                    val categories=JSONArray(skillCategories.split(",").map{it.trim()}.filter{it.isNotBlank()})
+                    val encoded=android.net.Uri.encode(selectedEngineer)
+                    request(origin,"/engineers/$encoded/skills",token,"PUT",JSONObject().put("categories",categories))
+                    message="Engineer skills saved"
+                }}){Text("Save engineer skills")}
+                OutlinedTextField(category,{category=it},label={Text("Category for repair target")})
+                Button(enabled=!busy && category.isNotBlank() && eta.toIntOrNull()?.let{it in 1..10080}==true,onClick={runTask {
+                    val encoded=android.net.Uri.encode(category)
+                    request(origin,"/category-targets/$encoded",token,"PUT",JSONObject().put("eta_minutes",eta.toInt()))
+                    message="Category repair target saved"
+                }}){Text("Save category target")}
             }
             if(role=="engineer") OutlinedTextField(solution,{solution=it},label={Text("Resolution notes")})
             if(role in listOf("supervisor","admin")) {
@@ -151,7 +201,11 @@ private fun Assist() {
                         Text("P"+t.getInt("priority")+" · "+status,style=MaterialTheme.typography.titleMedium)
                         Text(id+" · "+t.getString("line")+" · "+t.getString("model"))
                         Text(t.getString("description"))
-                        Text("Engineer: "+t.optString("engineer")+" | ETA: "+t.optString("eta_minutes")+" min")
+                        Text("Engineer: "+t.optString("engineer")+" | repair target: "+t.optString("eta_minutes")+" min")
+                        if(!t.isNull("remaining_repair_minutes")) Text("Estimated remaining repair: "+t.getInt("remaining_repair_minutes")+" min")
+                        if(!t.isNull("open_age_seconds")) Text("Ticket age: "+t.getLong("open_age_seconds")/60+" min")
+                        if(!t.isNull("repair_elapsed_seconds")) Text("Repair elapsed: "+t.getLong("repair_elapsed_seconds")/60+" min")
+                        if(t.optBoolean("repair_estimate_overdue")) Text("Repair estimate exceeded",color=MaterialTheme.colorScheme.error)
                         if(!t.isNull("solution")) Text("Solution: "+t.getString("solution"))
                         if(role in listOf("supervisor","admin") && status in listOf("NEW","REOPENED")) {
                             Button(enabled=!busy && selectedEngineer.isNotBlank() && eta.toIntOrNull()?.let{it>0}==true,onClick={runTask {

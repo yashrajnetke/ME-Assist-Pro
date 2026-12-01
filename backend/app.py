@@ -5,6 +5,7 @@ from fastapi import FastAPI, Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from typing import Literal
+from math import ceil
 
 DB = os.environ.get("ME_DATABASE", "me_assist.db")
 app = FastAPI(title="ME Assist Pro", version="0.1.0")
@@ -168,6 +169,26 @@ def login(body: Login):
         c.execute("INSERT INTO sessions VALUES(?,?,?)",(token_hash(token),employee["id"],(datetime.now(timezone.utc)+timedelta(hours=8)).isoformat()))
         return {"token":token,"employee":employee["id"],"role":employee["role"]}
 
+def seconds_between(start, end):
+    if not start or not end:
+        return None
+    return max(0, int((datetime.fromisoformat(end)-datetime.fromisoformat(start)).total_seconds()))
+
+def ticket_metrics(ticket, as_of):
+    t=dict(ticket)
+    # Current assignment cycle only; do not infer actual line downtime.
+    active=t["status"] in ("ASSIGNED","ACCEPTED","IN_PROGRESS")
+    t["response_seconds"]=seconds_between(t["assigned_at"],t["accepted_at"])
+    t["repair_elapsed_seconds"]=seconds_between(t["started_at"],t["resolved_at"] or (as_of if t["status"]=="IN_PROGRESS" else None))
+    t["open_age_seconds"]=seconds_between(t["created_at"],t["closed_at"] if t["status"]=="CLOSED" else as_of)
+    t["remaining_repair_minutes"]=None
+    t["repair_estimate_overdue"]=False
+    if active and t["eta_minutes"] is not None:
+        elapsed=t["repair_elapsed_seconds"] or 0
+        t["remaining_repair_minutes"]=max(0,ceil((t["eta_minutes"]*60-elapsed)/60))
+        t["repair_estimate_overdue"]=t["status"]=="IN_PROGRESS" and elapsed>t["eta_minutes"]*60
+    return t
+
 @app.get("/tickets")
 def list_tickets(user=Depends(auth)):
     with db() as c:
@@ -176,7 +197,8 @@ def list_tickets(user=Depends(auth)):
             rows=c.execute("SELECT * FROM tickets WHERE reporter=? ORDER BY priority,created_at",(user["id"],))
         else:
             rows=c.execute("SELECT * FROM tickets ORDER BY priority,created_at")
-        return [dict(r) for r in rows]
+        as_of=now()
+        return [ticket_metrics(r,as_of) for r in rows]
 
 @app.post("/tickets",status_code=201)
 def create_ticket(body:Ticket,user=Depends(auth)):
@@ -192,7 +214,16 @@ def create_ticket(body:Ticket,user=Depends(auth)):
 @app.get("/engineers")
 def engineers(user=Depends(auth)):
     with db() as c:
-        return [dict(r) for r in c.execute("""SELECT e.id, CASE WHEN t.id IS NOT NULL THEN 'BUSY' WHEN e.availability='AVAILABLE' AND (e.availability_at IS NULL OR e.availability_at < ?) THEN 'UNKNOWN' ELSE e.availability END AS availability,e.availability_at,t.id AS ticket,t.eta_minutes,t.started_at,t.line FROM employees e LEFT JOIN tickets t ON t.engineer=e.id AND t.status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS') WHERE e.role='engineer' ORDER BY e.id""",((datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(),))]
+        rows=c.execute("""SELECT e.id, CASE WHEN t.id IS NOT NULL THEN 'BUSY' WHEN e.availability='AVAILABLE' AND (e.availability_at IS NULL OR e.availability_at < ?) THEN 'UNKNOWN' ELSE e.availability END AS availability,e.availability_at,t.id AS ticket,t.eta_minutes,t.started_at,t.line FROM employees e LEFT JOIN tickets t ON t.engineer=e.id AND t.status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS') WHERE e.role='engineer' ORDER BY e.id""",((datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(),))
+        as_of=now()
+        result=[]
+        for row in rows:
+            e=dict(row)
+            elapsed=seconds_between(e["started_at"],as_of) or 0
+            e["remaining_repair_minutes"]=max(0,ceil((e["eta_minutes"]*60-elapsed)/60)) if e["ticket"] and e["eta_minutes"] is not None else None
+            e["repair_estimate_overdue"]=bool(e["started_at"] and e["eta_minutes"] is not None and elapsed>e["eta_minutes"]*60)
+            result.append(e)
+        return result
 
 @app.put("/availability")
 def availability(body:Availability,user=Depends(auth)):

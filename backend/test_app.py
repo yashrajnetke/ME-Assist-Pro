@@ -63,3 +63,17 @@ def test_automatic_dispatch():
     assert tickets[high["id"]]["engineer"]=="auto_engineer"
     assert tickets[high["id"]]["eta_minutes"]==25
     assert tickets[low["id"]]["status"]=="NEW"
+
+def test_ticket_timing_metrics():
+    from app import ticket_metrics
+    t={"status":"IN_PROGRESS","created_at":"2026-01-01T09:00:00+00:00","assigned_at":"2026-01-01T09:01:00+00:00","accepted_at":"2026-01-01T09:02:00+00:00","started_at":"2026-01-01T09:05:00+00:00","resolved_at":None,"closed_at":None,"eta_minutes":15}
+    m=ticket_metrics(t,"2026-01-01T09:15:30+00:00")
+    assert m["response_seconds"]==60
+    assert m["repair_elapsed_seconds"]==630
+    assert m["remaining_repair_minutes"]==5
+    assert m["open_age_seconds"]==930
+    assert not m["repair_estimate_overdue"]
+    overdue=ticket_metrics(t,"2026-01-01T09:21:00+00:00")
+    assert overdue["remaining_repair_minutes"]==0 and overdue["repair_estimate_overdue"]
+    queued=ticket_metrics({**t,"status":"NEW","assigned_at":None,"accepted_at":None,"started_at":None,"eta_minutes":None},"2026-01-01T09:21:00+00:00")
+    assert queued["remaining_repair_minutes"] is None and queued["repair_elapsed_seconds"] is None
