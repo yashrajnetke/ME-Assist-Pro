@@ -66,6 +66,8 @@ private fun Assist() {
     var skillCategories by remember { mutableStateOf("") }
     var tickets by remember { mutableStateOf(JSONArray()) }
     var engineers by remember { mutableStateOf(JSONArray()) }
+    var downtime by remember { mutableStateOf(JSONObject()) }
+    var restartNote by remember { mutableStateOf("") }
     var line by remember { mutableStateOf("") }
     var model by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Testing") }
@@ -79,9 +81,11 @@ private fun Assist() {
         val currentToken=token
         val nextTickets=JSONArray(request(origin,"/tickets",currentToken))
         val nextEngineers=JSONArray(request(origin,"/engineers",currentToken))
+        val nextDowntime=if(role in listOf("admin","supervisor","engineer")) JSONObject(request(origin,"/downtime",currentToken)) else JSONObject()
         if(token==currentToken && currentToken.isNotBlank()){
             tickets=nextTickets
             engineers=nextEngineers
+            downtime=nextDowntime
             lastRefresh=java.time.LocalTime.now().withNano(0).toString()
             refreshError=""
         }
@@ -128,7 +132,7 @@ private fun Assist() {
             Text("Open: $active | Critical: $critical | Available engineers: $available",style=MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Button(enabled=!busy,onClick={runTask {refresh()}}){Text("Refresh")}
-                OutlinedButton(enabled=!busy,onClick={token="";role="";tickets=JSONArray();engineers=JSONArray();message=""}){Text("Sign out locally")}
+                OutlinedButton(enabled=!busy,onClick={token="";role="";tickets=JSONArray();engineers=JSONArray();downtime=JSONObject();restartNote="";message=""}){Text("Sign out locally")}
             }
             if(role in listOf("operator","supervisor","admin")) {
                 Text("Raise ticket",style=MaterialTheme.typography.titleLarge)
@@ -146,6 +150,28 @@ private fun Assist() {
                     request(origin,"/tickets",token,"POST",JSONObject().put("line",line).put("model",model).put("category",category).put("description",description).put("quantity",quantity.toInt()).put("impact",impact))
                     description="";message="Ticket created";refresh()
                 }}){Text("Submit ticket")}
+            }
+            if(role in listOf("admin","supervisor","engineer") && downtime.has("events")){
+                Text("Production downtime",style=MaterialTheme.typography.titleLarge)
+                Text("Reported stopped lines: "+downtime.optInt("stopped_lines")+" | Last 24h line-minutes: "+downtime.optLong("total_line_seconds")/60)
+                if(role in listOf("admin","supervisor")) OutlinedTextField(restartNote,{restartNote=it},label={Text("Production restart confirmation note")})
+                val events=downtime.getJSONArray("events")
+                for(i in 0 until events.length()){
+                    val event=events.getJSONObject(i)
+                    if(event.isNull("ended_at")){
+                        Card(Modifier.fillMaxWidth()){
+                            Column(Modifier.padding(12.dp)){
+                                Text(event.getString("line")+" — reported stopped")
+                                Text("Elapsed: "+event.optLong("elapsed_seconds")/60+" min")
+                                if(role in listOf("admin","supervisor")) Button(enabled=!busy && restartNote.isNotBlank(),onClick={runTask{
+                                    request(origin,"/downtime/"+event.getInt("id")+"/restart",token,"POST",JSONObject().put("note",restartNote))
+                                    restartNote=""
+                                    refresh()
+                                }}){Text("Confirm production restarted")}
+                            }
+                        }
+                    }
+                }
             }
             Text("Engineer availability",style=MaterialTheme.typography.titleLarge)
             if(role=="engineer") {

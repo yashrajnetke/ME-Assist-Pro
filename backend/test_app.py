@@ -77,3 +77,28 @@ def test_ticket_timing_metrics():
     assert overdue["remaining_repair_minutes"]==0 and overdue["repair_estimate_overdue"]
     queued=ticket_metrics({**t,"status":"NEW","assigned_at":None,"accepted_at":None,"started_at":None,"eta_minutes":None},"2026-01-01T09:21:00+00:00")
     assert queued["remaining_repair_minutes"] is None and queued["repair_elapsed_seconds"] is None
+
+def test_line_downtime():
+    client=TestClient(app)
+    headers={}
+    for role in ("operator","supervisor","engineer"):
+        employee="downtime_"+role
+        provision(employee,role,"Test-only-password-123")
+        r=client.post("/login",json={"employee":employee,"password":"Test-only-password-123"})
+        assert r.status_code==200
+        headers[role]={"Authorization":"Bearer "+r.json()["token"]}
+    payload={"line":"Downtime Test Line","model":"Generic","category":"Test category","description":"Stopped","quantity":1,"impact":"STOPPED"}
+    assert client.post("/tickets",headers=headers["operator"],json=payload).status_code==201
+    assert client.post("/tickets",headers=headers["operator"],json={**payload,"line":" downtime  test LINE "}).status_code==201
+    assert client.get("/downtime",headers=headers["operator"]).status_code==403
+    events=client.get("/downtime",headers=headers["supervisor"]).json()["events"]
+    matches=[e for e in events if e["line_key"]=="downtime test line"]
+    assert len(matches)==1 and matches[0]["ended_at"] is None
+    path="/downtime/"+str(matches[0]["id"])+"/restart"
+    assert client.post(path,headers=headers["engineer"],json={"note":"running"}).status_code==403
+    assert client.post(path,headers=headers["supervisor"],json={"note":"  "}).status_code==422
+    assert client.post(path,headers=headers["supervisor"],json={"note":"Production running verified"}).status_code==200
+    assert client.post(path,headers=headers["supervisor"],json={"note":"again"}).status_code==409
+    assert client.post("/tickets",headers=headers["operator"],json=payload).status_code==201
+    matches=[e for e in client.get("/downtime",headers=headers["supervisor"]).json()["events"] if e["line_key"]=="downtime test line"]
+    assert len(matches)==2 and sum(e["ended_at"] is None for e in matches)==1

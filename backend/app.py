@@ -37,6 +37,8 @@ def init():
         CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), actor TEXT NOT NULL REFERENCES employees(id), action TEXT NOT NULL, at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS skills(employee TEXT NOT NULL REFERENCES employees(id), category TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(employee,category));
         CREATE TABLE IF NOT EXISTS category_targets(category TEXT PRIMARY KEY COLLATE NOCASE, eta_minutes INTEGER NOT NULL CHECK(eta_minutes BETWEEN 1 AND 10080));
+        CREATE TABLE IF NOT EXISTS downtime(id INTEGER PRIMARY KEY, line_key TEXT NOT NULL, line TEXT NOT NULL, started_at TEXT NOT NULL, started_by TEXT NOT NULL REFERENCES employees(id), source_ticket TEXT NOT NULL REFERENCES tickets(id), ended_at TEXT, ended_by TEXT REFERENCES employees(id), restart_note TEXT);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open_stoppage ON downtime(line_key) WHERE ended_at IS NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS one_active_ticket ON tickets(engineer) WHERE status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS');
         """)
 
@@ -200,14 +202,65 @@ def list_tickets(user=Depends(auth)):
         as_of=now()
         return [ticket_metrics(r,as_of) for r in rows]
 
+def line_key(line):
+    return " ".join(line.split()).casefold()
+
+def report_stoppage(c, ticket, actor, stamp):
+    key=line_key(ticket["line"])
+    c.execute("INSERT OR IGNORE INTO downtime(line_key,line,started_at,started_by,source_ticket) VALUES(?,?,?,?,?)",
+        (key,ticket["line"].strip(),stamp,actor,ticket["id"]))
+
+class Restart(BaseModel):
+    note: str = Field(min_length=1,max_length=1000)
+
+@app.get("/downtime")
+def downtime(user=Depends(auth)):
+    require(user,"admin","supervisor","engineer")
+    as_of=now()
+    start=(datetime.fromisoformat(as_of)-timedelta(hours=24)).isoformat()
+    with db() as c:
+        rows=c.execute("SELECT * FROM downtime WHERE ended_at IS NULL OR ended_at>? ORDER BY started_at DESC",(start,)).fetchall()
+        events=[]
+        totals={}
+        for row in rows:
+            e=dict(row)
+            e["elapsed_seconds"]=seconds_between(e["started_at"],e["ended_at"] or as_of)
+            e["window_seconds"]=seconds_between(max(start,e["started_at"]),min(as_of,e["ended_at"] or as_of))
+            totals[e["line_key"]]=totals.get(e["line_key"],0)+e["window_seconds"]
+            events.append(e)
+        return {"as_of":as_of,"window_start":start,"total_line_seconds":sum(totals.values()),"stopped_lines":sum(e["ended_at"] is None for e in events),"events":events}
+
+@app.post("/downtime/{event_id}/restart")
+def restart_line(event_id:int,body:Restart,user=Depends(auth)):
+    require(user,"admin","supervisor")
+    if not body.note.strip():
+        raise HTTPException(422,"Restart confirmation note required")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        e=c.execute("SELECT * FROM downtime WHERE id=?",(event_id,)).fetchone()
+        if e is None:
+            raise HTTPException(404,"Downtime event not found")
+        if e["ended_at"]:
+            raise HTTPException(409,"Line restart already recorded")
+        stamp=now()
+        c.execute("UPDATE downtime SET ended_at=?,ended_by=?,restart_note=? WHERE id=?",(stamp,user["id"],body.note.strip(),event_id))
+        audit(c,e["source_ticket"],user["id"],"LINE_RESTART_CONFIRMED")
+        return {"id":event_id,"ended_at":stamp,"elapsed_seconds":seconds_between(e["started_at"],stamp)}
+
 @app.post("/tickets",status_code=201)
 def create_ticket(body:Ticket,user=Depends(auth)):
     require(user,"operator","supervisor","admin")
     ticket="LAR-"+datetime.now(timezone.utc).strftime("%Y%m%d")+"-"+secrets.token_hex(5).upper()
     priority={"STOPPED":1,"REDUCED":2,"RUNNING":3}[body.impact]
+    if not line_key(body.line):
+        raise HTTPException(422,"Line name required")
     with db() as c:
-        c.execute("INSERT INTO tickets(id,reporter,line,model,category,description,quantity,priority,impact,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'NEW',?)",(ticket,user["id"],body.line,body.model,body.category,body.description,body.quantity,priority,body.impact,now()))
+        c.execute("BEGIN IMMEDIATE")
+        stamp=now()
+        c.execute("INSERT INTO tickets(id,reporter,line,model,category,description,quantity,priority,impact,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'NEW',?)",(ticket,user["id"],body.line,body.model,body.category,body.description,body.quantity,priority,body.impact,stamp))
         audit(c,ticket,user["id"],"CREATED")
+        if body.impact=="STOPPED":
+            report_stoppage(c,get_ticket(c,ticket),user["id"],stamp)
         dispatch_queue(c,user["id"])
         return get_ticket(c,ticket)
 
