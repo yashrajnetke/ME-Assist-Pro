@@ -42,3 +42,24 @@ def test_ticket_lifecycle():
     history=client.get(url+"/history",headers=headers["admin"]).json()
     assert [x["action"] for x in history]==["CREATED","ASSIGNED:engineer","ACCEPTED","IN_PROGRESS","RESOLVED","CLOSED"]
     assert client.post(url+"/transition",headers=headers["supervisor"],json={"action":"reopen"}).json()["status"]=="REOPENED"
+
+def test_automatic_dispatch():
+    client=TestClient(app)
+    headers={}
+    for employee,role in (("auto_admin","admin"),("auto_operator","operator"),("auto_engineer","engineer")):
+        provision(employee,role,"Test-only-password-123")
+        r=client.post("/login",json={"employee":employee,"password":"Test-only-password-123"})
+        headers[role]={"Authorization":"Bearer "+r.json()["token"]}
+    assert client.put("/engineers/auto_engineer/skills",headers=headers["operator"],json={"categories":["Network"]}).status_code==403
+    assert client.put("/engineers/auto_engineer/skills",headers=headers["admin"],json={"categories":["Network"]}).status_code==200
+    assert client.put("/category-targets/Network",headers=headers["admin"],json={"eta_minutes":25}).status_code==200
+    payload={"line":"Line 2","model":"Generic","category":"Network","description":"Generic test issue","quantity":1,"impact":"RUNNING"}
+    low=client.post("/tickets",headers=headers["operator"],json=payload).json()
+    high=client.post("/tickets",headers=headers["operator"],json={**payload,"impact":"STOPPED"}).json()
+    assert low["status"]==high["status"]=="NEW"
+    assert client.put("/availability",headers=headers["engineer"],json={"status":"AVAILABLE"}).status_code==200
+    tickets={x["id"]:x for x in client.get("/tickets",headers=headers["operator"]).json()}
+    assert tickets[high["id"]]["status"]=="ASSIGNED"
+    assert tickets[high["id"]]["engineer"]=="auto_engineer"
+    assert tickets[high["id"]]["eta_minutes"]==25
+    assert tickets[low["id"]]["status"]=="NEW"

@@ -134,6 +134,13 @@ private fun Assist() {
                 OutlinedTextField(eta,{eta=it},label={Text("Estimated repair minutes")})
             }
             if(role=="engineer") OutlinedTextField(solution,{solution=it},label={Text("Resolution notes")})
+            if(role in listOf("supervisor","admin")) {
+                Button(enabled=!busy,onClick={runTask {
+                    val result=JSONObject(request(origin,"/dispatch",token,"POST"))
+                    message="Automatically assigned "+result.getJSONArray("assigned").length()+" tickets"
+                    refresh()
+                }}){Text("Dispatch priority queue")}
+            }
             Text("Ticket queue",style=MaterialTheme.typography.titleLarge)
             for(i in 0 until tickets.length()) {
                 val t=tickets.getJSONObject(i)

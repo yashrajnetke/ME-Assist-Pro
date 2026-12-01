@@ -34,6 +34,8 @@ def init():
         CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, employee TEXT NOT NULL REFERENCES employees(id), expires TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, reporter TEXT NOT NULL REFERENCES employees(id), line TEXT NOT NULL, model TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, quantity INTEGER NOT NULL, priority INTEGER NOT NULL, impact TEXT NOT NULL, status TEXT NOT NULL, engineer TEXT REFERENCES employees(id), eta_minutes INTEGER, solution TEXT, created_at TEXT NOT NULL, assigned_at TEXT, accepted_at TEXT, started_at TEXT, resolved_at TEXT, closed_at TEXT);
         CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), actor TEXT NOT NULL REFERENCES employees(id), action TEXT NOT NULL, at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS skills(employee TEXT NOT NULL REFERENCES employees(id), category TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(employee,category));
+        CREATE TABLE IF NOT EXISTS category_targets(category TEXT PRIMARY KEY COLLATE NOCASE, eta_minutes INTEGER NOT NULL CHECK(eta_minutes BETWEEN 1 AND 10080));
         CREATE UNIQUE INDEX IF NOT EXISTS one_active_ticket ON tickets(engineer) WHERE status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS');
         """)
 
@@ -86,6 +88,61 @@ class Transition(BaseModel):
 class Availability(BaseModel):
     status: Literal["AVAILABLE","BREAK","OFFLINE"]
 
+class SkillConfig(BaseModel):
+    categories: list[str] = Field(max_length=100)
+
+class TargetConfig(BaseModel):
+    eta_minutes: int = Field(ge=1,le=10080)
+
+@app.put("/engineers/{employee}/skills")
+def configure_skills(employee: str, body: SkillConfig, user=Depends(auth)):
+    require(user,"admin")
+    categories=sorted({s.strip().casefold() for s in body.categories if s.strip()})
+    if any(len(s)>100 for s in categories):
+        raise HTTPException(422,"Skill category too long")
+    with db() as c:
+        if not c.execute("SELECT 1 FROM employees WHERE id=? AND role='engineer'",(employee,)).fetchone():
+            raise HTTPException(404,"Engineer not found")
+        c.execute("DELETE FROM skills WHERE employee=?",(employee,))
+        c.executemany("INSERT INTO skills VALUES(?,?)",[(employee,s) for s in categories])
+    return {"employee":employee,"categories":categories}
+
+@app.put("/category-targets/{category}")
+def configure_target(category: str, body: TargetConfig, user=Depends(auth)):
+    require(user,"admin")
+    category=category.strip().casefold()
+    if not category or len(category)>100:
+        raise HTTPException(422,"Invalid category")
+    with db() as c:
+        c.execute("INSERT INTO category_targets VALUES(?,?) ON CONFLICT(category) DO UPDATE SET eta_minutes=excluded.eta_minutes",(category,body.eta_minutes))
+    return {"category":category,"eta_minutes":body.eta_minutes}
+
+def dispatch_queue(c, actor):
+    cutoff=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+    assigned=[]
+    for t in c.execute("SELECT * FROM tickets WHERE status IN ('NEW','REOPENED') ORDER BY priority,created_at,id").fetchall():
+        category=t["category"].strip().casefold()
+        target=c.execute("SELECT eta_minutes FROM category_targets WHERE category=?",(category,)).fetchone()
+        if target is None:
+            continue
+        e=c.execute("""SELECT e.id FROM employees e JOIN skills s ON e.id=s.employee
+            WHERE e.role='engineer' AND e.availability='AVAILABLE' AND e.availability_at>=? AND s.category=?
+            AND NOT EXISTS(SELECT 1 FROM tickets t WHERE t.engineer=e.id AND t.status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS'))
+            ORDER BY (SELECT COUNT(*) FROM tickets t WHERE t.engineer=e.id AND t.assigned_at>=?), e.id LIMIT 1""",
+            (cutoff,category,(datetime.now(timezone.utc)-timedelta(days=1)).isoformat())).fetchone()
+        if e:
+            c.execute("UPDATE tickets SET engineer=?,eta_minutes=?,status='ASSIGNED',assigned_at=?,accepted_at=NULL,started_at=NULL,resolved_at=NULL,closed_at=NULL,solution=NULL WHERE id=?",(e["id"],target["eta_minutes"],now(),t["id"]))
+            audit(c,t["id"],actor,"AUTO_ASSIGNED:"+e["id"])
+            assigned.append(t["id"])
+    return assigned
+
+@app.post("/dispatch")
+def dispatch(user=Depends(auth)):
+    require(user,"admin","supervisor")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        return {"assigned":dispatch_queue(c,user["id"])}
+
 def audit(c, ticket, actor, action):
     c.execute("INSERT INTO history(ticket,actor,action,at) VALUES(?,?,?,?)",(ticket,actor,action,now()))
 
@@ -129,18 +186,22 @@ def create_ticket(body:Ticket,user=Depends(auth)):
     with db() as c:
         c.execute("INSERT INTO tickets(id,reporter,line,model,category,description,quantity,priority,impact,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'NEW',?)",(ticket,user["id"],body.line,body.model,body.category,body.description,body.quantity,priority,body.impact,now()))
         audit(c,ticket,user["id"],"CREATED")
+        dispatch_queue(c,user["id"])
         return get_ticket(c,ticket)
 
 @app.get("/engineers")
 def engineers(user=Depends(auth)):
     with db() as c:
-        return [dict(r) for r in c.execute("""SELECT e.id, CASE WHEN t.id IS NOT NULL THEN 'BUSY' ELSE e.availability END AS availability,e.availability_at,t.id AS ticket,t.eta_minutes,t.started_at,t.line FROM employees e LEFT JOIN tickets t ON t.engineer=e.id AND t.status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS') WHERE e.role='engineer' ORDER BY e.id""")]
+        return [dict(r) for r in c.execute("""SELECT e.id, CASE WHEN t.id IS NOT NULL THEN 'BUSY' WHEN e.availability='AVAILABLE' AND (e.availability_at IS NULL OR e.availability_at < ?) THEN 'UNKNOWN' ELSE e.availability END AS availability,e.availability_at,t.id AS ticket,t.eta_minutes,t.started_at,t.line FROM employees e LEFT JOIN tickets t ON t.engineer=e.id AND t.status IN ('ASSIGNED','ACCEPTED','IN_PROGRESS') WHERE e.role='engineer' ORDER BY e.id""",((datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(),))]
 
 @app.put("/availability")
 def availability(body:Availability,user=Depends(auth)):
     require(user,"engineer")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         c.execute("UPDATE employees SET availability=?,availability_at=? WHERE id=?",(body.status,now(),user["id"]))
+        if body.status=="AVAILABLE":
+            dispatch_queue(c,user["id"])
     return {"status":body.status}
 
 @app.post("/tickets/{ticket}/assign")
@@ -184,6 +245,8 @@ def transition(ticket:str,body:Transition,user=Depends(auth)):
         if body.action=="resolve":
             c.execute("UPDATE tickets SET solution=? WHERE id=?",(body.solution,ticket))
         audit(c,ticket,user["id"],new)
+        if new=="RESOLVED":
+            dispatch_queue(c,user["id"])
         return get_ticket(c,ticket)
 
 @app.get("/tickets/{ticket}/history")

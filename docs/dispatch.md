@@ -1,0 +1,2 @@
+# Automatic dispatch
+Admins configure approved skill categories via PUT /engineers/{employee}/skills and repair duration via PUT /category-targets/{category}. No unconfigured category is auto-assigned. The queue sorts by priority then creation time; only matching engineers with confirmed availability within one hour and no active ticket qualify. Dispatch runs on ticket creation, availability confirmation, resolution and authorized manual dispatch. ETA is a configured repair duration, not a predicted waiting time. Tests added; CI verification pending.
