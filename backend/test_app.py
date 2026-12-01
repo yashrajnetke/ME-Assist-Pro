@@ -135,3 +135,13 @@ def test_lar_import_export():
     exported=load_workbook(BytesIO(response.content))
     assert exported.active["E2"].value=="=generic issue" and exported.active["E2"].data_type=="s"
     assert client.get("/reports/summary",headers=h).json()["historical_records"]>=2
+
+
+def test_logout_revokes_session():
+    client=TestClient(app)
+    provision("logout_test","operator","Test-only-password-123")
+    token=client.post("/login",json={"employee":"logout_test","password":"Test-only-password-123"}).json()["token"]
+    h={"Authorization":"Bearer "+token}
+    assert client.get("/tickets",headers=h).status_code==200
+    assert client.post("/logout",headers=h).status_code==204
+    assert client.get("/tickets",headers=h).status_code==401

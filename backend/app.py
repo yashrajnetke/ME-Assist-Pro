@@ -160,6 +160,12 @@ def get_ticket(c, ticket):
         raise HTTPException(404,"Ticket not found")
     return dict(t)
 
+@app.post("/logout",status_code=204)
+def logout(credentials: HTTPAuthorizationCredentials = Depends(bearer), user=Depends(auth)):
+    with db() as c:
+        c.execute("DELETE FROM sessions WHERE token_hash=?",(token_hash(credentials.credentials),))
+    return Response(status_code=204)
+
 @app.get("/health")
 def health():
     return {"status":"ok"}

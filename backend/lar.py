@@ -40,7 +40,7 @@ def parse_lar(data):
                 if number>MAX_ROWS+100: raise ValueError("Too many worksheet rows")
                 if mapping is None:
                     if number>30: break
-                    candidate={ALIASES[k]:i for i,v in enumerate(row) if (k=re.sub(r"\s+"," ",str(v or "").strip().lower())) in ALIASES}
+                    candidate={ALIASES[k]:i for i,v in enumerate(row) if (k:=re.sub(r"\s+"," ",str(v or "").strip().lower())) in ALIASES}
                     if "issue" in candidate and "solution" in candidate: mapping=candidate
                     continue
                 record={f:cell_text(row[mapping[f]]) if f in mapping else None for f in FIELDS}
