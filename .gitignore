@@ -1,0 +1,12 @@
+*.db
+*.db-*
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+.idea/

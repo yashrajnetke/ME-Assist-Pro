@@ -1,0 +1,170 @@
+package com.meassistpro.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.json.JSONArray
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF12304A))) { Surface { Assist() } } }
+    }
+}
+
+private suspend fun request(origin: String, path: String, token: String = "", method: String = "GET", data: JSONObject? = null): String = withContext(Dispatchers.IO) {
+    val url = URL(origin.trimEnd('/') + path)
+    require(url.protocol == "https" && url.userInfo == null) { "Use the company HTTPS server" }
+    val conn = url.openConnection() as HttpsURLConnection
+    try {
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15000
+        conn.readTimeout = 15000
+        conn.requestMethod = method
+        if (token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
+        if (data != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(data.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val result = (if(code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+        if(code !in 200..299) throw IllegalStateException("Server response $code: " + result.take(350))
+        result
+    } finally { conn.disconnect() }
+}
+
+@Composable
+private fun Assist() {
+    val scope = rememberCoroutineScope()
+    var origin by remember { mutableStateOf("") }
+    var employee by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var role by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var tickets by remember { mutableStateOf(JSONArray()) }
+    var engineers by remember { mutableStateOf(JSONArray()) }
+    var line by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("Testing") }
+    var description by remember { mutableStateOf("") }
+    var quantity by remember { mutableStateOf("0") }
+    var impact by remember { mutableStateOf("RUNNING") }
+    var selectedEngineer by remember { mutableStateOf("") }
+    var eta by remember { mutableStateOf("15") }
+    var solution by remember { mutableStateOf("") }
+    suspend fun refresh() {
+        tickets = JSONArray(request(origin,"/tickets",token))
+        engineers = JSONArray(request(origin,"/engineers",token))
+    }
+    fun runTask(block: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        message = ""
+        scope.launch {
+            try { block() } catch(e: Exception) { message = e.message ?: "Request failed" } finally { busy = false }
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("ME Assist Pro",style=MaterialTheme.typography.headlineMedium)
+        if (token.isBlank()) {
+            Text("Employee sign in")
+            OutlinedTextField(origin,{origin=it},label={Text("HTTPS server URL")},singleLine=true)
+            OutlinedTextField(employee,{employee=it},label={Text("Employee ID")},singleLine=true)
+            OutlinedTextField(password,{password=it},label={Text("Password")},visualTransformation=PasswordVisualTransformation(),singleLine=true)
+            Button(enabled=!busy,onClick={runTask {
+                val r=JSONObject(request(origin,"/login",method="POST",data=JSONObject().put("employee",employee).put("password",password)))
+                token=r.getString("token"); role=r.getString("role"); password=""; refresh()
+            }}) { Text("Sign in") }
+        } else {
+            Text("$employee · $role")
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Button(enabled=!busy,onClick={runTask {refresh()}}){Text("Refresh")}
+                OutlinedButton(enabled=!busy,onClick={token="";role="";tickets=JSONArray();engineers=JSONArray();message=""}){Text("Sign out locally")}
+            }
+            if(role in listOf("operator","supervisor","admin")) {
+                Text("Raise ticket",style=MaterialTheme.typography.titleLarge)
+                OutlinedTextField(line,{line=it},label={Text("Line / department")})
+                OutlinedTextField(model,{model=it},label={Text("Model")})
+                OutlinedTextField(category,{category=it},label={Text("Issue category")})
+                OutlinedTextField(description,{description=it},label={Text("Issue description")})
+                OutlinedTextField(quantity,{quantity=it},label={Text("Affected NOS")})
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    listOf("RUNNING","REDUCED","STOPPED").forEach { value ->
+                        FilterChip(selected=impact==value,onClick={impact=value},label={Text(value)})
+                    }
+                }
+                Button(enabled=!busy && line.isNotBlank() && model.isNotBlank() && description.isNotBlank() && quantity.toIntOrNull()?.let{it>=0}==true,onClick={runTask {
+                    request(origin,"/tickets",token,"POST",JSONObject().put("line",line).put("model",model).put("category",category).put("description",description).put("quantity",quantity.toInt()).put("impact",impact))
+                    description="";message="Ticket created";refresh()
+                }}){Text("Submit ticket")}
+            }
+            Text("Engineer availability",style=MaterialTheme.typography.titleLarge)
+            if(role=="engineer") {
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    listOf("AVAILABLE","BREAK","OFFLINE").forEach { status ->
+                        OutlinedButton(enabled=!busy,onClick={runTask{request(origin,"/availability",token,"PUT",JSONObject().put("status",status));refresh()}}){Text(status.lowercase())}
+                    }
+                }
+            }
+            for(i in 0 until engineers.length()) {
+                val e=engineers.getJSONObject(i)
+                Text(e.getString("id")+" — "+e.getString("availability")+" | updated "+e.optString("availability_at","unknown"))
+                if(!e.isNull("ticket")) Text("Ticket: "+e.getString("ticket")+" | estimate "+e.optString("eta_minutes")+" min")
+            }
+            if(role in listOf("supervisor","admin")) {
+                OutlinedTextField(selectedEngineer,{selectedEngineer=it},label={Text("Engineer ID for assignment")})
+                OutlinedTextField(eta,{eta=it},label={Text("Estimated repair minutes")})
+            }
+            if(role=="engineer") OutlinedTextField(solution,{solution=it},label={Text("Resolution notes")})
+            Text("Ticket queue",style=MaterialTheme.typography.titleLarge)
+            for(i in 0 until tickets.length()) {
+                val t=tickets.getJSONObject(i)
+                val id=t.getString("id")
+                val status=t.getString("status")
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                        Text("P"+t.getInt("priority")+" · "+status,style=MaterialTheme.typography.titleMedium)
+                        Text(id+" · "+t.getString("line")+" · "+t.getString("model"))
+                        Text(t.getString("description"))
+                        Text("Engineer: "+t.optString("engineer")+" | ETA: "+t.optString("eta_minutes")+" min")
+                        if(!t.isNull("solution")) Text("Solution: "+t.getString("solution"))
+                        if(role in listOf("supervisor","admin") && status in listOf("NEW","REOPENED")) {
+                            Button(enabled=!busy && selectedEngineer.isNotBlank() && eta.toIntOrNull()?.let{it>0}==true,onClick={runTask {
+                                request(origin,"/tickets/$id/assign",token,"POST",JSONObject().put("engineer",selectedEngineer).put("eta_minutes",eta.toInt()));refresh()
+                            }}){Text("Assign")}
+                        }
+                        val action=when {
+                            role=="engineer" && t.optString("engineer")==employee -> when(status) {"ASSIGNED"->"accept";"ACCEPTED"->"start";"IN_PROGRESS"->"resolve";else->""}
+                            role in listOf("supervisor","admin") && status=="RESOLVED" -> "verify"
+                            role in listOf("supervisor","admin") && status=="CLOSED" -> "reopen"
+                            else -> ""
+                        }
+                        if(action.isNotEmpty()) Button(enabled=!busy && (action!="resolve" || solution.isNotBlank()),onClick={runTask {
+                            request(origin,"/tickets/$id/transition",token,"POST",JSONObject().put("action",action).put("solution",solution));refresh()
+                        }}){Text(action.replaceFirstChar{it.uppercase()})}
+                    }
+                }
+            }
+        }
+        if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if(message.isNotBlank()) Text(message)
+    }
+}
